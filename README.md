@@ -87,7 +87,10 @@ Plain `osmium c` and `osmium::compress` keep the minimal `OSM\x02` format byte-i
 
 - **Integrity verification**: Castagnoli CRC-32C per block and SHA-256 over the full stream.
 - **Memory presets**: `-l 1` (`table_bits = 13`, ~7 MiB) through `-l 7` (`table_bits = 23`,
-  ~9 GiB), `-l 0` (auto), or explicit `--table-bits 12..23`.
+  ~9 GiB), `-l 0` (auto), or explicit `--table-bits 12..23`. The figures are reserved address
+  space: since 0.4.0 the context tables are allocated zeroed and pages are committed only when
+  the model first touches them, so a small input at a high preset no longer pays for the whole
+  table up front.
 - **Reversible text/markup transform (`-x`)**: bijective case folding and static Wikipedia/XML
   token compaction using non-UTF-8 marker bytes (zero escaping overhead on UTF-8, lossless on
   arbitrary binary data).

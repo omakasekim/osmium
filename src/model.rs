@@ -193,6 +193,7 @@ struct Slot {
 #[repr(C, align(64))]
 struct Bucket([Slot; 4]);
 
+#[cfg(test)]
 const EMPTY_BUCKET: Bucket = Bucket(
     [Slot {
         check: 0,
@@ -200,8 +201,77 @@ const EMPTY_BUCKET: Bucket = Bucket(
     }; 4],
 );
 
+/// Bucket storage allocated zeroed, so the OS commits pages only when the model touches them.
+///
+/// `vec![EMPTY_BUCKET; n]` wrote every byte up front (about 5.5 GiB of the ~9 GiB at
+/// `table_bits = 23`) even for a 2 KB input, and `alloc_zeroed` with the 64-byte alignment
+/// of [`Bucket`] does the same (std falls back to `malloc` + `memset` above 16-byte
+/// alignment). So this asks for a 16-byte aligned `calloc` block with one spare bucket and
+/// aligns the start by hand.
+struct BucketBuf {
+    base: *mut u8,
+    layout: std::alloc::Layout,
+    ptr: *mut Bucket,
+    len: usize,
+}
+
+// SAFETY: `BucketBuf` uniquely owns its allocation (like `Vec<Bucket>`), and `Bucket` is plain
+// data, so moving it to or sharing it with another thread is sound.
+unsafe impl Send for BucketBuf {}
+unsafe impl Sync for BucketBuf {}
+
+impl BucketBuf {
+    fn zeroed(len: usize) -> Self {
+        const ALIGN: usize = std::mem::align_of::<Bucket>();
+        let size = len
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<Bucket>()))
+            .expect("bucket table size overflows");
+        let layout = std::alloc::Layout::from_size_align(size, 16).expect("bucket table layout");
+        // SAFETY: `size` is nonzero (at least one spare bucket). The block has room for `len`
+        // buckets after rounding `base` up to `ALIGN` (at most `ALIGN - 16` bytes are skipped,
+        // less than the spare bucket), and every byte is zero, which is a valid `Bucket`
+        // (`repr(C)` made of `u8`s; all zero equals the empty bucket).
+        unsafe {
+            let base = std::alloc::alloc_zeroed(layout);
+            if base.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            let ptr = base.add(base.align_offset(ALIGN)) as *mut Bucket;
+            BucketBuf {
+                base,
+                layout,
+                ptr,
+                len,
+            }
+        }
+    }
+}
+
+impl Drop for BucketBuf {
+    fn drop(&mut self) {
+        // SAFETY: `base` came from `alloc_zeroed` with exactly `layout`.
+        unsafe { std::alloc::dealloc(self.base, self.layout) }
+    }
+}
+
+impl std::ops::Deref for BucketBuf {
+    type Target = [Bucket];
+    fn deref(&self) -> &[Bucket] {
+        // SAFETY: `ptr` is aligned and points at `len` initialized buckets owned by `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl std::ops::DerefMut for BucketBuf {
+    fn deref_mut(&mut self) -> &mut [Bucket] {
+        // SAFETY: as in `deref`, and `&mut self` guarantees exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
 struct SlotTable {
-    buckets: Vec<Bucket>,
+    buckets: BucketBuf,
     mask: usize,
 }
 
@@ -209,7 +279,7 @@ impl SlotTable {
     /// `bits` counts cache lines (as before); each holds four contexts.
     fn new(bits: u32) -> Self {
         SlotTable {
-            buckets: vec![EMPTY_BUCKET; 1 << bits],
+            buckets: BucketBuf::zeroed(1 << bits),
             mask: (1 << bits) - 1,
         }
     }
@@ -945,5 +1015,25 @@ impl Predictor {
             0
         };
         self.long.update_byte(&self.buf, b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeroed_buckets_equal_empty_buckets() {
+        let t = BucketBuf::zeroed(1 << 12);
+        assert_eq!(t.len(), 1 << 12);
+        assert_eq!(t.as_ptr() as usize % std::mem::align_of::<Bucket>(), 0);
+        let empty = EMPTY_BUCKET;
+        for b in t.iter() {
+            for (sl, e) in b.0.iter().zip(empty.0.iter()) {
+                assert_eq!(sl.check, e.check);
+                assert_eq!(sl.s, e.s);
+            }
+        }
+        assert!(BucketBuf::zeroed(0).is_empty());
     }
 }

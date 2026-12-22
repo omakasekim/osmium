@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0] - 2026-12-22
+
+### Changed
+- Context slot tables are now allocated zeroed (16-byte aligned `calloc` block, aligned to
+  64 bytes by hand) instead of `vec![EMPTY_BUCKET; n]`, which wrote every byte up front
+  (about 5.5 GiB at `table_bits = 23`). Pages are committed only when the model touches them.
+  The bitstream is unchanged: archives are byte-identical to 0.3.0 (checked on v2, v3 `-l 7`
+  multi-block, and `-l 3 -x`).
+- Decompressing a 601-byte `-l 7` archive of 2 KB: 0.57-0.60 s and 3.1-3.5 GB peak RSS ->
+  0.08 s and 0.94 GB. A 32 x 1 KiB-block `-l 7` archive with `-j 4`: 25.8 s -> 9.2 s.
+  Declaring `table_bits = 23` in a tiny archive no longer costs the full table write per block
+  and worker; memory now grows with the data actually decoded. Default (auto preset) speed on a 9.3 MB text is unchanged.
+
 ## [0.3.0] - 2026-11-24
 
 ### Added
