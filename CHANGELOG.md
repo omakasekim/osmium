@@ -1,5 +1,29 @@
 # Changelog
 
+## [Unreleased]
+
+Archives are unchanged: v2 and v3 output is byte-identical to 0.4.0.
+
+### Fixed
+- A damaged `OSM\x02` archive decompressed to garbage with exit status 0, and `v` called it
+  "verified OK". The decoder now checks that it ends exactly at the end of the data, in the
+  state the encoder recorded there. In a test on a 1.2 KB archive, each of 198 single-bit
+  errors was found; bytes added at the end are found as well.
+- An archive that claimed a false length kept the decoder busy long after its data had run
+  out, up to 65,536 output bytes per input byte. Decoding now stops when the data ends.
+- `osmium d - out` replaced `out` before the input had been checked, so a damaged stream
+  destroyed the old file and left a partial one. Results are now written to a temporary file
+  in the same folder and take the name `out` only when they are complete.
+- `osmium c file file` and `osmium d file file` replaced the only copy of the input. They are
+  now refused.
+- Archives and presets with tables too large for a 32-bit program (`-l 7`, `--table-bits 22`)
+  aborted the browser build, which then stayed unusable. They are now an error.
+- `-j` with a huge number aborted when the threads could not be started. At most 256 are used.
+- The progress display for decompression assumed a ratio of 5 and could pass 100%.
+
+### Changed
+- `Error` has a new variant, `TooLargeForPlatform`.
+
 ## [0.4.0] - 2026-12-22
 
 ### Changed

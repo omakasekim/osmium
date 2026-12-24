@@ -38,8 +38,8 @@ The prize scores the compressed `enwik9` plus the size of the decompressor. The 
 on July 24, 2026 is **100,424,672 bytes** (Vladimir Ivanov, fx2-cmix-T). Osmium 0.1.0's total is
 168,311,575 bytes (archive plus the zipped decompressor), so it is not a contender: record
 entries run thousands of models, LSTM or transformer mixers and large preprocessing
-dictionaries for days. Osmium is a compact, readable member of the same family (about 900
-lines) that beats the general-purpose tools by a wide margin and is meant to be built on.
+dictionaries for days. Osmium is a compact, readable member of the same family (the model
+and coder are about 1,100 lines) that beats the general-purpose tools by a wide margin and is meant to be built on.
 
 ## How it works
 
@@ -65,7 +65,8 @@ probability. Prediction:
 - **SSE.** Four adaptive probability maps refine the result (partial byte; previous byte;
   previous two bytes; match state), and a small mixer learns how to weigh them.
 
-All arithmetic is integer, so archives are identical across platforms, and the browser build
+Coding uses only integer arithmetic (a few start-up tables come from exactly rounded
+floating-point operations), so archives are identical across platforms, and the browser build
 decodes the command-line tool's files and the other way round. Table sizes depend on the input
 length, which is stored in the header (inputs over 512 MB use about 9 GB).
 
@@ -86,6 +87,9 @@ Plain `osmium c` and `osmium::compress` keep the minimal `OSM\x02` format byte-i
 `-x/--transform`) or piping through `-` writes the framed `OSM\x03` format, which adds:
 
 - **Integrity verification**: Castagnoli CRC-32C per block and SHA-256 over the full stream.
+- **Damage detection for v2 too**: a v2 archive has no checksum, but the arithmetic coder must
+  end exactly at the end of the file in the state the encoder recorded there. `d` and `v`
+  check this, which works like a 32-bit checksum. For data you must be able to trust, use v3.
 - **Memory presets**: `-l 1` (`table_bits = 13`, ~7 MiB) through `-l 7` (`table_bits = 23`,
   ~9 GiB), `-l 0` (auto), or explicit `--table-bits 12..23`. The figures are reserved address
   space: since 0.4.0 the context tables are allocated zeroed and pages are committed only when
