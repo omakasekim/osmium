@@ -75,8 +75,24 @@ impl<'a> Decoder<'a> {
     }
 
     /// True if decoding needed bytes beyond the end of the input (a truncated file).
+    ///
+    /// The decoder is always exactly the encoder's four flush bytes ahead, so it never
+    /// reads past the end of an intact input. Checking this after every byte bounds the work
+    /// a false length can cause by the size of the input.
     pub fn overrun(&self) -> bool {
-        self.pos > self.data.len() + 4
+        self.pos > self.data.len()
+    }
+
+    /// Number of input bytes the decoder did not need.
+    pub fn unread(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    /// True if the coder is in the state [`Encoder::finish`] wrote down: all input used, and
+    /// the last four bytes equal to the lower bound. A damaged byte that changes a decoded
+    /// bit leaves both off course, so this works as a 32-bit check that costs no space.
+    pub fn finished(&self) -> bool {
+        self.pos == self.data.len() && self.x == self.x1
     }
 
     #[inline]

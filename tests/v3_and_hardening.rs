@@ -599,3 +599,116 @@ fn cli_end_to_end_subcommands_and_pipes() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+// ------------------------------------------------------------------ damaged v2 archives
+
+#[test]
+fn v2_damage_anywhere_is_detected() {
+    // The v2 format stores no checksum, but the coder ends in a known state.
+    let data = wiki_sample(2);
+    let valid = osmium::compress(&data, |_| {});
+    assert_eq!(osmium::decompress(&valid, |_| {}).unwrap(), data);
+    let step = (valid.len() / 60).max(1);
+    let tail = valid.len() - 6..valid.len();
+    for at in (4..valid.len()).step_by(step).chain(4..12).chain(tail) {
+        for flip in [0x01, 0x80] {
+            let mut bad = valid.clone();
+            bad[at] ^= flip;
+            assert!(
+                osmium::decompress(&bad, |_| {}).is_err(),
+                "a flip of {flip:#x} at {at}/{} went unnoticed",
+                valid.len()
+            );
+        }
+    }
+    let mut longer = valid.clone();
+    longer.push(0);
+    assert_eq!(
+        osmium::decompress(&longer, |_| {}),
+        Err(Error::TrailingData)
+    );
+    assert_eq!(
+        osmium::decompress(&valid[..valid.len() - 1], |_| {}),
+        Err(Error::Truncated)
+    );
+}
+
+#[test]
+fn a_false_length_does_not_keep_the_decoder_busy() {
+    // 20 KB that claim to hold 1 GB used to decode zeros for more than an hour.
+    let mut hostile = vec![0u8; 20_000];
+    hostile[..4].copy_from_slice(osmium::MAGIC);
+    hostile[4..12].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+    let mut rng = XorShift64(7);
+    for b in &mut hostile[12..] {
+        *b = rng.next() as u8;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(osmium::decompress(&hostile, |_| {})));
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the decoder should stop when the data runs out");
+    assert_eq!(result, Err(Error::Truncated));
+}
+
+#[test]
+fn cli_never_replaces_a_file_with_a_failed_result() {
+    let bin = env!("CARGO_BIN_EXE_osmium");
+    let tmp = std::env::temp_dir().join(format!("osmium_cli_safe_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let path = |name: &str| tmp.join(name).to_str().unwrap().to_string();
+    let run = |args: &[&str], stdin: Option<&str>| {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        if let Some(file) = stdin {
+            cmd.stdin(std::fs::File::open(file).unwrap());
+        }
+        cmd.output().unwrap()
+    };
+
+    // The second block is damaged, so the first has been decoded when the error shows.
+    let opts = Options {
+        level: 1,
+        block_size: 2048,
+        ..Options::default()
+    };
+    let mut bad = osmium::compress_with_options(&wiki_sample(15), &opts, |_| {}).unwrap();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    std::fs::write(path("bad.osm"), &bad).unwrap();
+    std::fs::write(path("keep"), "precious").unwrap();
+    let out = run(&["d", "-", &path("keep")], Some(&path("bad.osm")));
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(std::fs::read(path("keep")).unwrap(), b"precious");
+    let out = run(&["d", "-", &path("new")], Some(&path("bad.osm")));
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!tmp.join("new").exists());
+
+    // The input is never its own output, under any name.
+    let dotted = tmp.join(".").join("keep").to_str().unwrap().to_string();
+    for target in [path("keep"), dotted] {
+        let out = run(&["c", &path("keep"), &target], None);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("same file"));
+        assert_eq!(std::fs::read(path("keep")).unwrap(), b"precious");
+    }
+
+    // A success replaces the file and leaves nothing else behind.
+    assert!(run(&["c", &path("keep"), &path("a.osm")], None)
+        .status
+        .success());
+    assert!(run(&["d", &path("a.osm"), &path("new")], None)
+        .status
+        .success());
+    assert!(run(&["d", "-", &path("new")], Some(&path("a.osm")))
+        .status
+        .success());
+    assert_eq!(std::fs::read(path("new")).unwrap(), b"precious");
+    let mut names: Vec<_> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a.osm", "bad.osm", "keep", "new"]);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

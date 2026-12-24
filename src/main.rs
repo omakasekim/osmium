@@ -1,4 +1,5 @@
-use std::io::{self, BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -9,7 +10,7 @@ const USAGE: &str = "usage:
   osmium d <input> <output> [options]   decompress ('-' for stdin/stdout)
   osmium t <input> [options]            compress, decompress in memory, verify, report
   osmium i <archive> [--json]           inspect archive headers and blocks without decoding
-  osmium v <archive> [options]          verify archive integrity (CRC-32C + SHA-256 for v3)
+  osmium v <archive> [options]          verify archive integrity (v3: CRC-32C and SHA-256)
   osmium a <input> [options]            entropy & per-stage predictor diagnostics
 
 options:
@@ -122,6 +123,103 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
     })
 }
 
+/// A result on its way to `target`. The data goes to a file next to it, which takes the
+/// target's name in [`OutputFile::commit`] once everything has been written. A failure
+/// leaves an existing target as it was, and no partial result under its name.
+struct OutputFile {
+    file: std::fs::File,
+    target: PathBuf,
+    /// `None` when writing straight to something that is not a regular file, like a device.
+    temp: Option<PathBuf>,
+}
+
+impl OutputFile {
+    fn create(path: &str) -> Result<Self, String> {
+        let fail = |e: io::Error| format!("{path}: {e}");
+        // Follow links, so that the file they name is replaced and not the link.
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let existing = std::fs::metadata(&target).ok();
+        if existing.as_ref().is_some_and(|m| !m.is_file()) {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .map_err(fail)?;
+            return Ok(OutputFile {
+                file,
+                target,
+                temp: None,
+            });
+        }
+        if existing
+            .as_ref()
+            .is_some_and(|m| m.permissions().readonly())
+        {
+            return Err(format!("{path}: the file is read-only"));
+        }
+        let mut name = std::ffi::OsString::from(".");
+        name.push(
+            target
+                .file_name()
+                .ok_or(format!("{path}: not a file name"))?,
+        );
+        name.push(format!(".{}.tmp", std::process::id()));
+        let temp = target.with_file_name(name);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(fail)?;
+        let output = OutputFile {
+            file,
+            target,
+            temp: Some(temp),
+        };
+        if let Some(meta) = existing {
+            output
+                .file
+                .set_permissions(meta.permissions())
+                .map_err(fail)?;
+        }
+        Ok(output)
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        if let Some(temp) = &self.temp {
+            std::fs::rename(temp, &self.target)
+                .map_err(|e| format!("{}: {e}", self.target.display()))?;
+            self.temp = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OutputFile {
+    fn drop(&mut self) {
+        if let Some(temp) = &self.temp {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+}
+
+fn write_file(path: &str, data: &[u8]) -> Result<(), String> {
+    let mut out = OutputFile::create(path)?;
+    out.file
+        .write_all(data)
+        .map_err(|e| format!("{path}: {e}"))?;
+    out.commit()
+}
+
+/// Refuses to replace the input with the result, which would destroy the only copy.
+fn check_distinct(input: &str, output: &str) -> Result<(), String> {
+    let (Ok(a), Ok(b)) = (std::fs::canonicalize(input), std::fs::canonicalize(output)) else {
+        return Ok(());
+    };
+    if a == b && a.is_file() {
+        return Err(format!("{input} and {output} are the same file"));
+    }
+    Ok(())
+}
+
 fn progress(total: usize, t0: Instant, quiet: bool) -> impl FnMut(usize) {
     move |done| {
         if !quiet && total > (16 << 20) && done > 0 {
@@ -156,10 +254,10 @@ fn run(args: &[String]) -> Result<(), String> {
     let cmd = args[0].as_str();
     let parsed = parse_flags(&args[1..])?;
     let read = |p: &str| std::fs::read(p).map_err(|e| format!("{p}: {e}"));
-    let write = |p: &str, d: &[u8]| std::fs::write(p, d).map_err(|e| format!("{p}: {e}"));
 
     match (cmd, parsed.positional.as_slice()) {
         ("c", [i, o]) => {
+            check_distinct(i, o)?;
             let streaming = i == "-" || o == "-";
             let t0 = Instant::now();
             if streaming {
@@ -178,13 +276,17 @@ fn run(args: &[String]) -> Result<(), String> {
                         |_| {},
                     ),
                     ("-", path) => {
-                        let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
-                        osmium::compress_stream(
+                        let f = OutputFile::create(path)?;
+                        let stats = osmium::compress_stream(
                             BufReader::new(stdin.lock()),
-                            BufWriter::new(f),
+                            BufWriter::new(&f.file),
                             &opts,
                             |_| {},
-                        )
+                        );
+                        if stats.is_ok() {
+                            f.commit()?;
+                        }
+                        stats
                     }
                     (path, "-") => {
                         let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -224,7 +326,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     progress(data.len(), t0, parsed.json),
                 )
                 .map_err(|e| e.to_string())?;
-                write(o, &out)?;
+                write_file(o, &out)?;
                 let secs = t0.elapsed().as_secs_f64();
                 if parsed.json {
                     let info = osmium::inspect(&out).map_err(|e| e.to_string())?;
@@ -238,6 +340,7 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         ("d", [i, o]) => {
+            check_distinct(i, o)?;
             let streaming = i == "-" || o == "-";
             let t0 = Instant::now();
             if streaming {
@@ -250,12 +353,16 @@ fn run(args: &[String]) -> Result<(), String> {
                         |_| {},
                     ),
                     ("-", path) => {
-                        let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
-                        osmium::decompress_stream(
+                        let f = OutputFile::create(path)?;
+                        let stats = osmium::decompress_stream(
                             BufReader::new(stdin.lock()),
-                            BufWriter::new(f),
+                            BufWriter::new(&f.file),
                             |_| {},
-                        )
+                        );
+                        if stats.is_ok() {
+                            f.commit()?;
+                        }
+                        stats
                     }
                     (path, "-") => {
                         let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
@@ -282,13 +389,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             } else {
                 let data = read(i)?;
+                let total = osmium::inspect(&data).map_or(0, |info| info.original_len);
                 let out = osmium::decompress_with_threads(
                     &data,
                     parsed.options.threads,
-                    progress(data.len() * 5, t0, parsed.json),
+                    progress(total as usize, t0, parsed.json),
                 )
                 .map_err(|e| format!("{i}: {e}"))?;
-                write(o, &out)?;
+                write_file(o, &out)?;
                 let secs = t0.elapsed().as_secs_f64();
                 if parsed.json {
                     println!(

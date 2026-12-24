@@ -40,6 +40,10 @@ pub const DEFAULT_STREAM_BLOCK_SIZE: usize = 4 << 20;
 /// Maximum uncompressed block size accepted in `OSM\x03` (256 MiB).
 pub const MAX_BLOCK_SIZE: usize = 256 << 20;
 
+/// Largest table exponent whose tables (about 2.3 GiB) fit in this platform's address space.
+/// Allocating more would abort the program, which in a browser kills the whole module.
+const MAX_USABLE_TABLE_BITS: u32 = if usize::BITS < 64 { 21 } else { MAX_TABLE_BITS };
+
 const V3_HEADER_LEN: usize = 20;
 const V3_BLOCK_HEADER_LEN: usize = 16;
 const V3_TRAILER_LEN: usize = 40; // u64 total_len + [u8; 32] sha256
@@ -113,9 +117,9 @@ impl Options {
             if !(MIN_TABLE_BITS..=MAX_TABLE_BITS).contains(&tb) {
                 return Err(Error::InvalidOptions("table_bits must be in 12..=23"));
             }
-            return Ok(tb);
+            return usable_table_bits(tb);
         }
-        level_to_table_bits(self.level, size_hint)
+        usable_table_bits(level_to_table_bits(self.level, size_hint)?)
     }
 
     fn validate_for_compress(&self) -> Result<(), Error> {
@@ -144,6 +148,15 @@ impl Options {
     }
 }
 
+fn usable_table_bits(table_bits: u32) -> Result<u32, Error> {
+    if table_bits > MAX_USABLE_TABLE_BITS {
+        return Err(Error::InvalidOptions(
+            "this memory preset needs a 64-bit program",
+        ));
+    }
+    Ok(table_bits)
+}
+
 /// Map preset `level` (`0` = auto, `1..=7`) to context table exponent (`12..=23`).
 pub fn level_to_table_bits(level: u8, size_hint: usize) -> Result<u32, Error> {
     match level {
@@ -168,6 +181,8 @@ pub enum Error {
     ChecksumMismatch,
     CorruptTransform,
     TrailingData,
+    /// The archive's memory preset does not fit in a 32-bit address space (WebAssembly).
+    TooLargeForPlatform,
     InvalidOptions(&'static str),
     Io(String),
 }
@@ -176,13 +191,19 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::NotOsmium => f.write_str("not an Osmium file (bad header)"),
-            Error::Truncated => f.write_str("the file is truncated"),
+            Error::Truncated => f.write_str("the file is truncated or damaged"),
             Error::CorruptHeader => f.write_str("corrupt or unsupported Osmium v3 header"),
             Error::ChecksumMismatch => {
-                f.write_str("integrity check failed (CRC-32C or SHA-256 mismatch)")
+                f.write_str("integrity check failed: the archive is damaged")
             }
             Error::CorruptTransform => f.write_str("corrupt transformed text stream"),
-            Error::TrailingData => f.write_str("unexpected trailing data after archive trailer"),
+            Error::TrailingData => {
+                f.write_str("the archive is damaged, or something follows its end")
+            }
+            Error::TooLargeForPlatform => f.write_str(
+                "this archive needs more memory than a 32-bit program can address; \
+                 use the 64-bit command-line tool",
+            ),
             Error::InvalidOptions(msg) => write!(f, "invalid options: {msg}"),
             Error::Io(msg) => write!(f, "I/O error: {msg}"),
         }
@@ -380,6 +401,9 @@ fn decode_raw_block(
     if payload.len() < 4 {
         return Err(Error::Truncated);
     }
+    if table_bits > MAX_USABLE_TABLE_BITS {
+        return Err(Error::TooLargeForPlatform);
+    }
     // Anti-bomb ratio guard: no real input compresses better than ~1:65536 here.
     if (coded_len as u64) > (payload.len() as u64).saturating_mul(1 << 16) + (1 << 20) {
         return Err(Error::Truncated);
@@ -395,13 +419,13 @@ fn decode_raw_block(
             p.update(bit);
             c = (c << 1) | bit;
         }
+        if dec.overrun() {
+            return Err(Error::Truncated);
+        }
         out.push(c);
         if i & 0x3f_ffff == 0 {
             progress(i);
         }
-    }
-    if dec.overrun() {
-        return Err(Error::Truncated);
     }
     Ok(out)
 }
@@ -450,6 +474,10 @@ fn decode_v3_block(
     Ok(raw)
 }
 
+/// More threads than this gain nothing, and starting too many aborts the program.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_THREADS: usize = 256;
+
 fn effective_threads(requested: usize, work_items: usize) -> usize {
     if work_items <= 1 {
         return 1;
@@ -468,7 +496,7 @@ fn effective_threads(requested: usize, work_items: usize) -> usize {
         } else {
             requested
         };
-        n.max(1).min(work_items)
+        n.clamp(1, MAX_THREADS).min(work_items)
     }
 }
 
@@ -533,6 +561,9 @@ fn decompress_v2(data: &[u8], mut progress: impl FnMut(usize)) -> Result<Vec<u8>
         return Err(Error::Truncated);
     }
     let n = usize::try_from(n_u64).map_err(|_| Error::Truncated)?;
+    if auto_table_bits(n) > MAX_USABLE_TABLE_BITS {
+        return Err(Error::TooLargeForPlatform);
+    }
     let init_cap = n.min(data.len().saturating_mul(8).max(4096));
     let mut out = Vec::with_capacity(init_cap);
     let mut p = Predictor::new(n);
@@ -544,13 +575,22 @@ fn decompress_v2(data: &[u8], mut progress: impl FnMut(usize)) -> Result<Vec<u8>
             p.update(bit);
             c = (c << 1) | bit;
         }
+        if dec.overrun() {
+            return Err(Error::Truncated);
+        }
         out.push(c);
         if i & 0x3f_ffff == 0 {
             progress(i);
         }
     }
-    if dec.overrun() {
-        return Err(Error::Truncated);
+    // v2 has no checksum, but an intact archive leaves the coder in the state the encoder
+    // wrote at its end.
+    if !dec.finished() {
+        return Err(if dec.unread() > 0 {
+            Error::TrailingData
+        } else {
+            Error::ChecksumMismatch
+        });
     }
     Ok(out)
 }
@@ -1170,10 +1210,8 @@ pub fn decompress_stream<R: Read, W: Write>(
 
     // Ensure no trailing garbage follows the trailer.
     let mut extra = [0u8; 1];
-    match reader.read(&mut extra) {
-        Ok(0) => {}
-        Ok(_) => return Err(Error::TrailingData),
-        Err(e) => return Err(Error::Io(e.to_string())),
+    if read_chunk(&mut reader, &mut extra)? != 0 {
+        return Err(Error::TrailingData);
     }
 
     if expected_total != total_out {
@@ -1246,8 +1284,9 @@ pub fn inspect(data: &[u8]) -> Result<ArchiveInfo, Error> {
 /// Decompress and verify an `OSM\x02` or `OSM\x03` archive, returning its verified [`ArchiveInfo`].
 ///
 /// For `OSM\x03`, verifies every block's CRC-32C, transformed stream structure, total length,
-/// absence of trailing bytes, and full-stream SHA-256. For `OSM\x02`, verifies bitstream
-/// decoding completes without overrun.
+/// absence of trailing bytes, and full-stream SHA-256. `OSM\x02` stores no checksum, so for
+/// it this verifies that decoding ends exactly at the end of the data, in the state the
+/// encoder recorded there.
 pub fn verify(data: &[u8], threads: usize) -> Result<ArchiveInfo, Error> {
     let mut info = inspect(data)?;
     let _ = decompress_with_threads(data, threads, |_| {})?;
