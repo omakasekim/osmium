@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.1] - 2026-12-24
 
 Archives are unchanged: v2 and v3 output is byte-identical to 0.4.0.
 
