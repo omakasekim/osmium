@@ -712,3 +712,109 @@ fn cli_never_replaces_a_file_with_a_failed_result() {
     assert_eq!(names, ["a.osm", "bad.osm", "keep", "new"]);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn damage_is_never_mistaken_for_data() {
+    // Random damage must end in an error or in the original data, and the two decoders must
+    // agree which. Nothing may panic.
+    let mut rng = XorShift64(0x05A1_7E57);
+    let data = wiki_sample(3);
+    let archives: Vec<Vec<u8>> = [(0, false), (0, true), (400, false), (400, true)]
+        .into_iter()
+        .map(|(block_size, text_transform)| {
+            let opts = Options {
+                level: 1,
+                block_size,
+                text_transform,
+                ..Options::default()
+            };
+            osmium::compress_with_options(&data, &opts, |_| {}).unwrap()
+        })
+        .collect();
+    for round in 0..240 {
+        let mut bad = archives[round % archives.len()].clone();
+        for _ in 0..1 + rng.next() % 3 {
+            let at = rng.next() as usize % bad.len();
+            match rng.next() % 5 {
+                0 => bad[at] ^= 1 << (rng.next() % 8),
+                1 => bad[at] = rng.next_u8(),
+                2 => bad.truncate(at + 1),
+                3 => bad.insert(at, rng.next_u8()),
+                _ => {
+                    let head = bad.len().min(40);
+                    bad[at % head] = 0xff;
+                }
+            }
+        }
+        let whole = osmium::decompress_with_threads(&bad, 2, |_| {});
+        let mut streamed = Vec::new();
+        let stream = osmium::decompress_stream(&bad[..], &mut streamed, |_| {});
+        assert_eq!(whole.is_ok(), stream.is_ok(), "{whole:?} / {stream:?}");
+        if let Ok(out) = whole {
+            assert!(out == data && streamed == data, "round {round}");
+        }
+    }
+}
+
+// ------------------------------------------------------------------ format stability
+
+#[test]
+fn archives_are_identical_to_earlier_releases() {
+    // Digests of what 0.4.1 wrote (the first two are the same for 0.2.0). If one of them
+    // changes, older archives can no longer be read: that needs a new format version.
+    let text = wiki_sample(40);
+    let noise = XorShift64(99).bytes(5_000);
+    let digest = |archive: &[u8]| checksum::hex_digest(&checksum::sha256(archive));
+    assert_eq!(
+        digest(&osmium::compress(&text, |_| {})),
+        "f14485efdd020e7da292699f5e901a5d7db29b403352bde42f5238bed0dd2136"
+    );
+    assert_eq!(
+        digest(&osmium::compress(&noise, |_| {})),
+        "981bbf88e51dd8abe84831ed8b7039895ae51289d82b75d6187183d3d5ec0cc7"
+    );
+    let opts = Options {
+        level: 2,
+        block_size: 6_000,
+        text_transform: true,
+        ..Options::default()
+    };
+    assert_eq!(
+        digest(&osmium::compress_with_options(&text, &opts, |_| {}).unwrap()),
+        "229b332e636d44b7c01d3e726c93ce95041c0826a0fdcf63b81073ddf3ec402a"
+    );
+}
+
+// ------------------------------------------------------------------ closed or full outputs
+
+#[test]
+#[cfg(unix)]
+fn cli_survives_a_reader_that_stops_early() {
+    let bin = env!("CARGO_BIN_EXE_osmium");
+    let tmp = std::env::temp_dir().join(format!("osmium_cli_pipe_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (input, archive) = (tmp.join("in"), tmp.join("out.osm"));
+    std::fs::write(&input, wiki_sample(5)).unwrap();
+    let closed = || {
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        writer
+    };
+    // Nobody reads the messages: the work is done all the same.
+    let status = Command::new(bin)
+        .arg("c")
+        .args([&input, &archive])
+        .stderr(closed())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    for args in [&["--help"][..], &["i", archive.to_str().unwrap()]] {
+        let status = Command::new(bin)
+            .args(args)
+            .stdout(closed())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
