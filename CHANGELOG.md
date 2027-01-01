@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.4.2] - 2027-01-02
+
+Archives are unchanged: v2 and v3 output is byte-identical to 0.4.1.
+
+### Changed
+- Compression and decompression take about a fifth to a third less time. 34 MB of text with
+  the same table size as `enwik8`, one core of a 2.1 GHz Xeon: 293 s -> 198 s to compress and
+  244 s -> 190 s to decompress. Not timed on Apple silicon yet.
+  The bit histories and run entries of the current byte are kept in a small working copy, all
+  table lookups of a nibble are started together so that their cache misses overlap, and the
+  mixers work on fixed-size arrays of 16-bit inputs that the compiler can turn into vector
+  instructions. There is no new unsafe code and no new dependency.
+
+### Fixed
+- `osmium` aborted when its standard output was closed early or could not be written
+  (`osmium i x.osm | head -1`, a full disk). A reader that stops early is no longer an error,
+  and a failed write is reported with exit status 1.
+- `osmium c` and `d` aborted, and lost their work, when nobody read their messages any more
+  (`2>&1 | head -1`). Messages that cannot be written are now dropped.
+- `-j` was ignored when compressing a stream: `osmium c - out -b 128K -j 4` used one core. It now
+  encodes that many blocks at once and keeps that many in memory. The archives are the same.
+- A result is flushed to the disk before it takes the place of an existing file, so a power
+  cut can no longer leave an empty file under the old name.
+
+### Added
+- Tests that pin the exact bytes of v2 and v3 archives, damage archives at random in both
+  decoders, and run the program with closed outputs.
+
 ## [0.4.1] - 2026-12-24
 
 Archives are unchanged: v2 and v3 output is byte-identical to 0.4.0.

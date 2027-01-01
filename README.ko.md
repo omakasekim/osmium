@@ -1,10 +1,10 @@
 # Osmium: 순수 Rust 컨텍스트 믹싱(Context-Mixing) 텍스트 압축기
 
-Osmium은 Hutter Prize 데이터셋(`enwik8`, `enwik9`)으로 검증된 순수 Rust 컨텍스트 믹싱 압축기입니다. 정수 연산만으로 동작하여 네이티브 CLI와 WebAssembly 브라우저 데모(<https://omakasekim.github.io/osmium/>) 간 바이트 단위 완벽 호환을 보장합니다.
+Osmium은 Hutter Prize 데이터셋(`enwik8`, `enwik9`)으로 검증된 순수 Rust 컨텍스트 믹싱 압축기입니다. 부호화에 정수 연산만 사용하여 네이티브 CLI와 WebAssembly 브라우저 데모(<https://omakasekim.github.io/osmium/>) 간 바이트 단위 완벽 호환을 보장합니다.
 
 English documentation: [`README.md`](./README.md)
 
-## 핵심 성능 및 기능 (v0.4.0)
+## 핵심 성능 및 기능 (v0.4.2)
 
 - **압축률**: `enwik8` (100 MB) → **18,485,784 바이트 (1.479 bits/byte)** (`xz -9e` 24.8 MB, `bzip2 -9` 29.0 MB, `gzip -9` 36.5 MB 대비 대폭 우수).
 - **예측 파이프라인**: 19개 컨텍스트 모델(차수 0~8, 단어/마크업/간접 컨텍스트) + 4-way 집합연관 비트 히스토리 + 런/매치(7B, 24B) 모델 + 4개 게이트 로지스틱 믹서 + 4단계 SSE 보정 + 이진 산술 부호화.
