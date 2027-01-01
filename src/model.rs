@@ -105,8 +105,8 @@ impl Stretch {
         Stretch(t)
     }
     #[inline]
-    fn get(&self, p: i32) -> i32 {
-        self.0[p as usize] as i32
+    fn get(&self, p: i32) -> i16 {
+        self.0[p as usize]
     }
 }
 
@@ -145,37 +145,41 @@ fn counter_update(c: &mut u32, bit: u8, limit: u32, rates: &Rates) {
 // ------------------------------------------------------------------ bit histories
 
 /// A bit history in one byte: counts of zeros (high nibble) and ones (low nibble), each
-/// saturating at 15. On a bit, the opposite count is discounted (to 2 + half the excess), so
+/// saturating at 15. On a bit, the opposite count is discounted (to 5 + half the excess), so
 /// the history favours recent behaviour as in paq's nonstationary states.
-struct NextState([[u8; 2]; 256]);
+struct NextState {
+    next: [[u8; 2]; 256],
+    /// How one-sided a history is, for histories that hold only zeros or only ones.
+    lean: [i16; 256],
+}
 
 impl NextState {
     fn new() -> Self {
-        let mut t = [[0u8; 2]; 256];
-        for (st, row) in t.iter_mut().enumerate() {
+        let mut next = [[0u8; 2]; 256];
+        let mut lean = [0i16; 256];
+        for (st, row) in next.iter_mut().enumerate() {
             let (n0, n1) = ((st >> 4) as u8, (st & 15) as u8);
             let disc = |n: u8| if n > 5 { 5 + (n - 5) / 2 } else { n };
             row[0] = ((n0 + 1).min(15) << 4) | disc(n1);
             row[1] = (disc(n0) << 4) | (n1 + 1).min(15);
+            if n0 == 0 || n1 == 0 {
+                lean[st] = 64 * (n1 as i16 - n0 as i16);
+            }
         }
-        NextState(t)
+        NextState { next, lean }
     }
 }
 
-/// Adaptive map from bit history to probability, one per context model.
-struct StateMap(Vec<u32>);
+/// Adaptive maps from bit history to probability, one per context model and bit position.
+type StateMaps = Vec<[[u32; 256]; N_CTX]>;
 
-impl StateMap {
-    fn new() -> Self {
-        let mut t = vec![0u32; 256 * 8];
-        for (i, c) in t.iter_mut().enumerate() {
-            let st = i & 255;
-            let (n0, n1) = ((st >> 4) as f64, (st & 15) as f64);
-            let p = ((n1 + 0.4) / (n0 + n1 + 0.8) * (1 << 22) as f64) as u32;
-            *c = p.min((1 << 22) - 1) << 10;
-        }
-        StateMap(t)
-    }
+fn new_state_maps() -> StateMaps {
+    let map = std::array::from_fn(|st| {
+        let (n0, n1) = ((st >> 4) as f64, (st & 15) as f64);
+        let p = ((n1 + 0.4) / (n0 + n1 + 0.8) * (1 << 22) as f64) as u32;
+        p.min((1 << 22) - 1) << 10
+    });
+    vec![[map; N_CTX]; 8]
 }
 
 // ------------------------------------------------------------------ hashed nibble slots
@@ -284,17 +288,22 @@ impl SlotTable {
         }
     }
 
-    /// (bucket, way) for `h` and whether the context was already present. A new context
-    /// replaces the way whose first bit history has seen the fewest bits.
+    /// Reads the bucket `h` falls in. Doing this for every table before the first
+    /// [`find`](Self::find) lets the processor fetch them all from memory at the same time.
     #[inline]
-    fn find(&mut self, h: u64) -> (usize, usize, bool) {
-        let bi = h as usize & self.mask;
+    fn touch(&self, h: u64) -> u8 {
+        self.buckets[h as usize & self.mask].0[0].check
+    }
+
+    /// The slot for `h` and whether the context was already present. A new context replaces
+    /// the slot of its bucket whose first bit history has seen the fewest bits.
+    #[inline]
+    fn find(&mut self, h: u64) -> (SlotRef, bool) {
+        let bucket = h as usize & self.mask;
         let check = (h >> 56) as u8 | 1;
-        let b = &mut self.buckets[bi].0;
-        for (w, sl) in b.iter().enumerate() {
-            if sl.check == check {
-                return (bi, w, true);
-            }
+        let b = &mut self.buckets[bucket].0;
+        if let Some(way) = b.iter().position(|sl| sl.check == check) {
+            return (SlotRef { bucket, way }, true);
         }
         let total = |sl: &Slot| {
             if sl.check == 0 {
@@ -303,10 +312,22 @@ impl SlotTable {
                 1 + (sl.s[0] >> 4) as u32 + (sl.s[0] & 15) as u32
             }
         };
-        let w = (0..4).min_by_key(|&w| total(&b[w])).unwrap();
-        b[w] = Slot { check, s: [0; 15] };
-        (bi, w, false)
+        let way = (0..4).min_by_key(|&w| total(&b[w])).unwrap();
+        b[way] = Slot { check, s: [0; 15] };
+        (SlotRef { bucket, way }, false)
     }
+
+    #[inline]
+    fn histories(&mut self, at: SlotRef) -> &mut [u8; 15] {
+        &mut self.buckets[at.bucket].0[at.way].s
+    }
+}
+
+/// Where a context's bit histories are in its [`SlotTable`].
+#[derive(Clone, Copy, Default)]
+struct SlotRef {
+    bucket: usize,
+    way: usize,
 }
 
 /// Per byte context: the byte that last followed it and how many times in a row (16-bit check).
@@ -321,6 +342,11 @@ impl RunTable {
             t: vec![0; 1 << bits],
             mask: (1 << bits) - 1,
         }
+    }
+    /// As [`SlotTable::touch`].
+    #[inline]
+    fn touch(&self, h: u64) -> u32 {
+        self.t[h as usize & self.mask]
     }
     #[inline]
     fn index(&mut self, h: u64) -> usize {
@@ -345,36 +371,39 @@ fn hash2(a: u64, b: u64) -> u64 {
 
 // ------------------------------------------------------------------ mixer
 
+/// Mixers take a multiple of this many inputs, the last ones padded with zeros, so that
+/// vector instructions can handle all of them.
+const LANES: usize = 8;
+
 /// Gated linear mixer in the logistic domain: one weight vector per selector value.
-struct Mixer {
-    n: usize,
-    weights: Vec<i32>,
+struct Mixer<const N: usize> {
+    weights: Vec<[i32; N]>,
     set: usize,
     lr: i32,
 }
 
-impl Mixer {
-    fn new(n: usize, sets: usize, lr: i32) -> Self {
+impl<const N: usize> Mixer<N> {
+    /// `inputs` is the number of inputs in use (the rest of the `N` are padding).
+    fn new(inputs: usize, sets: usize, lr: i32) -> Self {
         Mixer {
-            n,
-            weights: vec![(1 << 16) * 3 / (2 * n as i32); n * sets],
+            weights: vec![[(1 << 16) * 3 / (2 * inputs as i32); N]; sets],
             set: 0,
             lr,
         }
     }
     #[inline]
-    fn mix(&mut self, x: &[i32], set: usize) -> i32 {
-        self.set = set * self.n;
-        let w = &self.weights[self.set..self.set + self.n];
+    fn mix(&mut self, x: &[i16; N], set: usize) -> i32 {
+        self.set = set;
+        let w = &self.weights[set];
         let dot: i64 = x.iter().zip(w).map(|(&a, &b)| a as i64 * b as i64).sum();
         (dot >> 16).clamp(-2047, 2047) as i32
     }
+    /// `err` is within +-4095 and `lr` at most 4, so their product fits 16 bits.
     #[inline]
-    fn update(&mut self, x: &[i32], err: i32) {
-        let e = err * self.lr;
-        let w = &mut self.weights[self.set..self.set + self.n];
-        for (wi, &xi) in w.iter_mut().zip(x) {
-            *wi += (xi * e) >> 14;
+    fn update(&mut self, x: &[i16; N], err: i32) {
+        let e = (err * self.lr) as i16;
+        for (w, &x) in self.weights[self.set].iter_mut().zip(x) {
+            *w = w.wrapping_add((x as i32 * e as i32) >> 14);
         }
     }
 }
@@ -401,7 +430,7 @@ impl Apm {
     }
     #[inline]
     fn pp(&mut self, st: &Stretch, p: i32, cx: usize) -> i32 {
-        let s = st.get(p) + 2048;
+        let s = st.get(p) as i32 + 2048;
         let (lo, w) = ((s >> 7) as usize, s & 127);
         let base = cx * 33 + lo;
         self.idx = base + ((w >> 6) as usize);
@@ -488,12 +517,12 @@ impl LongMatch {
     }
 
     /// Two mixer inputs for the next bit.
-    fn inputs(&mut self, st: &Stretch, c0: u32, bitpos: u32) -> (i32, i32) {
+    fn inputs(&mut self, st: &Stretch, c0: u32, bitpos: u32) -> (i16, i16) {
         if self.len > 0 && (self.byte + 256) >> (8 - bitpos) == c0 {
             let b = (self.byte >> (7 - bitpos)) & 1;
             self.idx = self.bucket() * 2 + b as usize;
             let p = st.get(counter_p12(self.ctr[self.idx]));
-            let conf = 512 + 32 * self.bucket() as i32;
+            let conf = 512 + 32 * self.bucket() as i16;
             (p, if b == 1 { conf } else { -conf })
         } else {
             self.idx = usize::MAX;
@@ -511,7 +540,8 @@ impl LongMatch {
 // ------------------------------------------------------------------ predictor
 
 const N_CTX: usize = 19; // hashed context models
-const N_IN: usize = 3 * N_CTX + 5; // two per context + match model (2 inputs) + bias
+const N_IN: usize = 3 * N_CTX + 5; // three per context, two per match model, bias
+const N_PAD: usize = N_IN.next_multiple_of(LANES);
 const MATCH_MIN: usize = 7;
 
 pub struct Predictor {
@@ -519,17 +549,16 @@ pub struct Predictor {
     rates: Rates,
     tables: Vec<SlotTable>,
     runs: Vec<RunTable>,
-    maps: Vec<StateMap>,
+    maps: StateMaps,
     next: NextState,
-    way: [usize; N_CTX],
-    run_at: [usize; N_CTX],
     ctx: [u64; N_CTX],
-    slot: [usize; N_CTX],
+    slot: [SlotRef; N_CTX],
+    hist: [[u8; 15]; N_CTX], // working copy of the slots' bit histories
     state: [u8; N_CTX],
     seen: u32,
-    m4: Mixer,
-    pr4: i32,
-    run_ctr: Vec<u32>,
+    run_at: [usize; N_CTX],
+    run: [u32; N_CTX], // working copy of the run table entries
+    run_ctr: [[u32; 64]; N_CTX],
     run_idx: [usize; N_CTX],
     // byte state
     c0: u32,    // partial byte with a leading 1
@@ -554,16 +583,18 @@ pub struct Predictor {
     match_idx: usize,
     long: LongMatch,
     // mixing
-    x: [i32; N_IN],
-    m1: Mixer,
-    m2: Mixer,
-    m3: Mixer,
-    mf: Mixer,
-    xf: [i32; 5],
+    x: [i16; N_PAD],
+    m1: Mixer<N_PAD>,
+    m2: Mixer<N_PAD>,
+    m3: Mixer<N_PAD>,
+    m4: Mixer<N_PAD>,
+    mf: Mixer<LANES>,
+    xf: [i16; LANES],
     pr_mix: i32,
     pr1: i32,
     pr2: i32,
     pr3: i32,
+    pr4: i32,
     a1: Apm,
     a2: Apm,
     a3: Apm,
@@ -573,8 +604,8 @@ pub struct Predictor {
     p2: i32,
     p3: i32,
     p4: i32,
-    ms: Mixer,
-    xs: [i32; 6],
+    ms: Mixer<LANES>,
+    xs: [i16; LANES],
     pr_ms: i32,
     pr: i32,
 }
@@ -620,17 +651,16 @@ impl Predictor {
             rates: Rates::new(),
             tables: bits.iter().map(|&b| SlotTable::new(b)).collect(),
             runs: bits.iter().map(|&b| RunTable::new(b + 2)).collect(),
-            maps: (0..N_CTX).map(|_| StateMap::new()).collect(),
+            maps: new_state_maps(),
             next: NextState::new(),
-            way: [0; N_CTX],
-            run_at: [0; N_CTX],
             ctx: [0; N_CTX],
-            slot: [0; N_CTX],
+            slot: [SlotRef::default(); N_CTX],
+            hist: [[0; 15]; N_CTX],
             state: [0; N_CTX],
             seen: 0,
-            m4: Mixer::new(N_IN, 256, 3),
-            pr4: 2048,
-            run_ctr: vec![COUNTER_INIT; N_CTX * 64],
+            run_at: [0; N_CTX],
+            run: [0; N_CTX],
+            run_ctr: [[COUNTER_INIT; 64]; N_CTX],
             run_idx: [usize::MAX; N_CTX],
             c0: 1,
             nib: 1,
@@ -652,16 +682,18 @@ impl Predictor {
             match_ctr: [COUNTER_INIT; 64],
             match_idx: 0,
             long: LongMatch::new(match_bits - 2),
-            x: [0; N_IN],
+            x: [0; N_PAD],
             m1: Mixer::new(N_IN, 256, 3),
             m2: Mixer::new(N_IN, 2048, 3),
             m3: Mixer::new(N_IN, 256 * 8, 3),
+            m4: Mixer::new(N_IN, 256, 3),
             mf: Mixer::new(5, 256, 4),
-            xf: [0; 5],
+            xf: [0; LANES],
             pr_mix: 2048,
             pr1: 2048,
             pr2: 2048,
             pr3: 2048,
+            pr4: 2048,
             a1: Apm::new(256, 7),
             a2: Apm::new(65536, 7),
             a3: Apm::new(1 << a3_bits, 7),
@@ -672,7 +704,7 @@ impl Predictor {
             p3: 2048,
             p4: 2048,
             ms: Mixer::new(6, 8, 2),
-            xs: [0; 6],
+            xs: [0; LANES],
             pr_ms: 2048,
             pr: 2048,
         }
@@ -744,21 +776,47 @@ impl Predictor {
         ];
     }
 
+    /// Looks up the next nibble in every context table, and at the start of a byte every
+    /// run table as well.
     fn find_slots(&mut self) {
-        for i in 0..N_CTX {
-            let (b, w, seen) = self.tables[i].find(hash2(self.ctx[i], self.c0 as u64));
-            self.slot[i] = b;
-            self.way[i] = w;
-            if seen {
-                self.seen |= 1 << i
-            } else {
-                self.seen &= !(1 << i)
+        let hashes: [u64; N_CTX] = std::array::from_fn(|i| hash2(self.ctx[i], self.c0 as u64));
+        let new_byte = self.bitpos == 0;
+        let run_hashes: [u64; N_CTX] = if new_byte {
+            std::array::from_fn(|i| hash2(self.ctx[i], 0x52_55_4e))
+        } else {
+            [0; N_CTX]
+        };
+        // Nearly all of these lookups miss the processor's caches, so start them together.
+        let mut touched = 0;
+        for (table, &h) in self.tables.iter().zip(&hashes) {
+            touched |= table.touch(h) as u32;
+        }
+        if new_byte {
+            for (runs, &h) in self.runs.iter().zip(&run_hashes) {
+                touched |= runs.touch(h);
             }
         }
-        if self.bitpos == 0 {
+        std::hint::black_box(touched);
+
+        self.seen = 0;
+        for i in 0..N_CTX {
+            let (slot, seen) = self.tables[i].find(hashes[i]);
+            self.slot[i] = slot;
+            self.hist[i] = *self.tables[i].histories(slot);
+            self.seen |= (seen as u32) << i;
+        }
+        if new_byte {
             for i in 0..N_CTX {
-                self.run_at[i] = self.runs[i].index(hash2(self.ctx[i], 0x52_55_4e));
+                self.run_at[i] = self.runs[i].index(run_hashes[i]);
+                self.run[i] = self.runs[i].t[self.run_at[i]];
             }
+        }
+    }
+
+    /// Writes the bit histories of the finished nibble back to the tables.
+    fn store_slots(&mut self) {
+        for i in 0..N_CTX {
+            *self.tables[i].histories(self.slot[i]) = self.hist[i];
         }
     }
 
@@ -774,20 +832,13 @@ impl Predictor {
     }
 
     fn predict(&mut self) {
+        let maps = &self.maps[self.bitpos as usize];
         for i in 0..N_CTX {
-            let state = self.tables[i].buckets[self.slot[i]].0[self.way[i]].s[self.nib - 1];
+            let state = self.hist[i][self.nib - 1];
             self.state[i] = state;
-            let p = counter_p12(self.maps[i].0[self.bitpos as usize * 256 + state as usize]);
-            self.x[2 * i] = self.st.get(p);
+            self.x[2 * i] = self.st.get(counter_p12(maps[i][state as usize]));
             // a second view: how one-sided the history is (deterministic contexts)
-            let (n0, n1) = ((state >> 4) as i32, (state & 15) as i32);
-            self.x[2 * i + 1] = if n0 == 0 && n1 > 0 {
-                64 * n1
-            } else if n1 == 0 && n0 > 0 {
-                -64 * n0
-            } else {
-                0
-            };
+            self.x[2 * i + 1] = self.next.lean[state as usize];
         }
         // match model: does the byte at the match pointer still agree with this byte so far?
         let expected =
@@ -800,7 +851,7 @@ impl Predictor {
             Some(b) => {
                 self.match_idx = self.match_bucket() * 2 + b as usize;
                 let p = self.st.get(counter_p12(self.match_ctr[self.match_idx]));
-                let conf = (self.match_bucket() as i32 * 64).min(2047);
+                let conf = self.match_bucket() as i16 * 64;
                 (p, if b == 1 { conf } else { -conf })
             }
             None => {
@@ -810,12 +861,12 @@ impl Predictor {
         };
         // run model: the byte that last followed each context, if it still agrees with this byte
         for i in 0..N_CTX {
-            let r = self.runs[i].t[self.run_at[i]];
+            let r = self.run[i];
             let (rb, rc) = ((r >> 8) & 0xff, (r & 0xff) as usize);
             self.x[2 * N_CTX + 2 + i] = if rc > 0 && (rb + 256) >> (8 - self.bitpos) == self.c0 {
                 let eb = ((rb >> (7 - self.bitpos)) & 1) as usize;
-                self.run_idx[i] = i * 64 + rc.min(31) * 2 + eb;
-                self.st.get(counter_p12(self.run_ctr[self.run_idx[i]]))
+                self.run_idx[i] = rc.min(31) * 2 + eb;
+                self.st.get(counter_p12(self.run_ctr[i][self.run_idx[i]]))
             } else {
                 self.run_idx[i] = usize::MAX;
                 0
@@ -847,7 +898,7 @@ impl Predictor {
         let sel4 = ((self.seen >> 2 & 7) | (self.seen >> 9 & 8) | (self.seen >> 1 & 16)) as usize;
         let s4 = self.m4.mix(&self.x, sel4 << 3 | self.bitpos as usize);
         self.pr4 = squash(s4);
-        self.xf = [s1, s2, s3, s4, 256];
+        self.xf[..5].copy_from_slice(&[s1 as i16, s2 as i16, s3 as i16, s4 as i16, 256]);
         self.pr_mix = squash(self.mf.mix(&self.xf, self.c0 as usize));
         let p1 = self.a1.pp(&self.st, self.pr_mix, self.c0 as usize);
         let h = (self.c0 as usize | ((self.c4 as usize & 0xff) << 8)) & 0xffff;
@@ -868,14 +919,14 @@ impl Predictor {
         self.p3 = p3;
         self.p4 = p4;
         let avg = (p1 + 2 * p2 + 3 * p3 + 2 * p4 + 4) >> 3;
-        self.xs = [
+        self.xs[..6].copy_from_slice(&[
             self.st.get(avg),
             self.st.get(p1),
             self.st.get(p2),
             self.st.get(p3),
             self.st.get(p4),
             self.st.get(self.pr_mix),
-        ];
+        ]);
         let sm = self.ms.mix(&self.xs, self.bitpos as usize);
         self.pr_ms = squash(sm).clamp(1, 4095);
         self.pr = ((avg + self.pr_ms + 1) >> 1).clamp(1, 4095);
@@ -884,21 +935,16 @@ impl Predictor {
     pub fn update(&mut self, bit: u8) {
         // learn
         let nib = self.nib - 1;
+        let maps = &mut self.maps[self.bitpos as usize];
         for i in 0..N_CTX {
-            let s = self.slot[i];
-            let st = self.state[i];
-            counter_update(
-                &mut self.maps[i].0[self.bitpos as usize * 256 + st as usize],
-                bit,
-                1023,
-                &self.rates,
-            );
-            self.tables[i].buckets[s].0[self.way[i]].s[nib] =
-                self.next.0[st as usize][bit as usize];
+            let st = self.state[i] as usize;
+            counter_update(&mut maps[i][st], bit, 1023, &self.rates);
+            self.hist[i][nib] = self.next.next[st][bit as usize];
         }
         for i in 0..N_CTX {
             if self.run_idx[i] != usize::MAX {
-                counter_update(&mut self.run_ctr[self.run_idx[i]], bit, 255, &self.rates);
+                let ctr = &mut self.run_ctr[i][self.run_idx[i]];
+                counter_update(ctr, bit, 255, &self.rates);
             }
         }
         self.long.update_bit(bit, &self.rates);
@@ -924,6 +970,7 @@ impl Predictor {
         self.nib = (self.nib << 1) | bit as usize;
         self.bitpos += 1;
         if self.bitpos == 8 {
+            self.store_slots();
             self.end_byte((self.c0 & 0xff) as u8);
             self.c0 = 1;
             self.nib = 1;
@@ -932,6 +979,7 @@ impl Predictor {
             self.find_slots();
         } else if self.bitpos == 4 {
             self.nib = 1;
+            self.store_slots();
             self.find_slots();
         }
         self.predict();
@@ -942,9 +990,9 @@ impl Predictor {
         self.ind1[i1] = self.ind1[i1] << 8 | b as u16;
         self.ind2[i2] = self.ind2[i2] << 8 | b as u16;
         for i in 0..N_CTX {
-            let r = &mut self.runs[i].t[self.run_at[i]];
-            let (rb, rc) = ((*r >> 8) & 0xff, *r & 0xff);
-            *r = (*r & 0xffff_0000)
+            let r = self.run[i];
+            let (rb, rc) = ((r >> 8) & 0xff, r & 0xff);
+            self.runs[i].t[self.run_at[i]] = (r & 0xffff_0000)
                 | if rc > 0 && rb == b as u32 {
                     rb << 8 | (rc + 1).min(255)
                 } else {

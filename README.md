@@ -39,7 +39,7 @@ on July 24, 2026 is **100,424,672 bytes** (Vladimir Ivanov, fx2-cmix-T). Osmium 
 168,311,575 bytes (archive plus the zipped decompressor), so it is not a contender: record
 entries run thousands of models, LSTM or transformer mixers and large preprocessing
 dictionaries for days. Osmium is a compact, readable member of the same family (the model
-and coder are about 1,100 lines) that beats the general-purpose tools by a wide margin and is meant to be built on.
+and coder are about 1,200 lines) that beats the general-purpose tools by a wide margin and is meant to be built on.
 
 ## How it works
 

@@ -3,7 +3,8 @@
 //! Every bit is predicted by 19 hashed context models, a run model, and short/long
 //! match models, combined by four gated logistic mixers and a final mixer, refined by
 //! four SSE/APM stages and a learned SSE mixer, and coded with a binary arithmetic coder.
-//! All arithmetic is integer, so compression and decompression agree bit for bit on any
+//! Coding uses integers only (two small start-up tables come from exactly rounded
+//! floating-point operations), so compression and decompression agree bit for bit on any
 //! platform.
 //!
 //! Two archive formats are supported:
