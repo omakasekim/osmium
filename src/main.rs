@@ -5,6 +5,25 @@ use std::time::Instant;
 
 use osmium::{Format, Options};
 
+/// Like `println!`, which aborts the program when the output can't be written.
+macro_rules! say {
+    ($($arg:tt)*) => { print_line(&format!($($arg)*))? };
+}
+
+/// Like `eprint!`, but messages that nobody can read any more don't stop the work.
+macro_rules! note {
+    ($($arg:tt)*) => { { let _ = write!(io::stderr(), $($arg)*); } };
+}
+
+/// Writes a line to standard output. A reader that has seen enough, like `head`, is no error.
+fn print_line(line: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(format!("standard output: {e}")),
+        _ => Ok(()),
+    }
+}
+
 const USAGE: &str = "usage:
   osmium c <input> <output> [options]   compress ('-' for stdin/stdout uses v3 streaming)
   osmium d <input> <output> [options]   decompress ('-' for stdin/stdout)
@@ -185,7 +204,10 @@ impl OutputFile {
 
     fn commit(mut self) -> Result<(), String> {
         if let Some(temp) = &self.temp {
-            std::fs::rename(temp, &self.target)
+            // The data has to be on the disk before it replaces anything.
+            self.file
+                .sync_all()
+                .and_then(|()| std::fs::rename(temp, &self.target))
                 .map_err(|e| format!("{}: {e}", self.target.display()))?;
             self.temp = None;
         }
@@ -225,7 +247,7 @@ fn progress(total: usize, t0: Instant, quiet: bool) -> impl FnMut(usize) {
         if !quiet && total > (16 << 20) && done > 0 {
             let s = t0.elapsed().as_secs_f64();
             if s > 0.0 {
-                eprint!(
+                note!(
                     "\r  {:5.1}%  {:6.2} MB/s",
                     100.0 * done as f64 / total as f64,
                     done as f64 / s / 1e6
@@ -241,11 +263,11 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     match args[0].as_str() {
         "-h" | "--help" | "help" => {
-            println!("{USAGE}");
+            say!("{USAGE}");
             return Ok(());
         }
         "-V" | "--version" | "version" => {
-            println!("osmium {}", osmium::VERSION);
+            say!("osmium {}", osmium::VERSION);
             return Ok(());
         }
         _ => {}
@@ -306,7 +328,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         .sha256
                         .map(|d| format!("\"{}\"", osmium::checksum::hex_digest(&d)))
                         .unwrap_or_else(|| "null".into());
-                    println!(
+                    say!(
                         "{{\"command\":\"compress\",\"format\":\"OSM3\",\"input_bytes\":{},\"output_bytes\":{},\"blocks\":{},\"seconds\":{secs:.4},\"sha256\":{sha}}}",
                         stats.input_bytes, stats.output_bytes, stats.blocks
                     );
@@ -330,7 +352,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 let secs = t0.elapsed().as_secs_f64();
                 if parsed.json {
                     let info = osmium::inspect(&out).map_err(|e| e.to_string())?;
-                    println!(
+                    say!(
                         "{{\"command\":\"compress\",\"seconds\":{secs:.4},\"archive\":{}}}",
                         info.to_json()
                     );
@@ -377,14 +399,16 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("{i}: {e}"))?;
                 let secs = t0.elapsed().as_secs_f64();
                 if parsed.json && o != "-" {
-                    println!(
+                    say!(
                         "{{\"command\":\"decompress\",\"input_bytes\":{},\"output_bytes\":{},\"blocks\":{},\"seconds\":{secs:.4}}}",
                         stats.input_bytes, stats.output_bytes, stats.blocks
                     );
                 } else {
-                    eprintln!(
-                        "\rdecompressed {} -> {} bytes in {:.1} s",
-                        stats.input_bytes, stats.output_bytes, secs
+                    note!(
+                        "\rdecompressed {} -> {} bytes in {:.1} s\n",
+                        stats.input_bytes,
+                        stats.output_bytes,
+                        secs
                     );
                 }
             } else {
@@ -399,14 +423,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 write_file(o, &out)?;
                 let secs = t0.elapsed().as_secs_f64();
                 if parsed.json {
-                    println!(
+                    say!(
                         "{{\"command\":\"decompress\",\"input_bytes\":{},\"output_bytes\":{},\"seconds\":{secs:.4}}}",
                         data.len(),
                         out.len()
                     );
                 } else {
-                    eprintln!(
-                        "\rdecompressed {} -> {} bytes in {:.1} s",
+                    note!(
+                        "\rdecompressed {} -> {} bytes in {:.1} s\n",
                         data.len(),
                         out.len(),
                         secs
@@ -441,39 +465,39 @@ fn run(args: &[String]) -> Result<(), String> {
             if parsed.json {
                 let mut info = osmium::inspect(&out).map_err(|e| e.to_string())?;
                 info.verified = true;
-                println!(
+                say!(
                     "{{\"command\":\"test\",\"roundtrip_ok\":true,\"compress_seconds\":{c_secs:.4},\"decompress_seconds\":{d_secs:.4},\"archive\":{}}}",
                     info.to_json()
                 );
             } else {
-                eprintln!("\rround trip OK, decompressed in {:.1} s", d_secs);
+                note!("\rround trip OK, decompressed in {:.1} s\n", d_secs);
             }
         }
         ("i" | "info", [archive]) => {
             let data = read(archive)?;
             let info = osmium::inspect(&data).map_err(|e| format!("{archive}: {e}"))?;
             if parsed.json {
-                println!("{}", info.to_json());
+                say!("{}", info.to_json());
             } else {
                 let fmt = match info.format {
                     Format::V2 => "OSM v2",
                     Format::V3 => "OSM v3",
                 };
-                println!("format:       {fmt}");
-                println!("original:     {} bytes", info.original_len);
-                println!(
+                say!("format:       {fmt}");
+                say!("original:     {} bytes", info.original_len);
+                say!(
                     "compressed:   {} bytes ({:.4} bits/byte, ratio {:.3})",
                     info.compressed_len,
                     info.bits_per_byte(),
                     info.ratio()
                 );
-                println!("table_bits:   {}", info.table_bits);
+                say!("table_bits:   {}", info.table_bits);
                 if info.format == Format::V3 {
-                    println!("transform:    {}", info.text_transform);
-                    println!("block_size:   {}", info.block_size);
-                    println!("blocks:       {}", info.blocks.len());
+                    say!("transform:    {}", info.text_transform);
+                    say!("block_size:   {}", info.block_size);
+                    say!("blocks:       {}", info.blocks.len());
                     if let Some(d) = &info.sha256 {
-                        println!("sha256:       {}", osmium::checksum::hex_digest(d));
+                        say!("sha256:       {}", osmium::checksum::hex_digest(d));
                     }
                 }
             }
@@ -485,7 +509,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("{archive}: {e}"))?;
             let secs = t0.elapsed().as_secs_f64();
             if parsed.json {
-                println!(
+                say!(
                     "{{\"command\":\"verify\",\"ok\":true,\"seconds\":{secs:.4},\"archive\":{}}}",
                     info.to_json()
                 );
@@ -494,8 +518,8 @@ fn run(args: &[String]) -> Result<(), String> {
                     Format::V2 => "OSM v2",
                     Format::V3 => "OSM v3",
                 };
-                eprintln!(
-                    "verified OK ({fmt}, {} -> {} bytes, {:.4} bits/byte) in {:.2} s",
+                note!(
+                    "verified OK ({fmt}, {} -> {} bytes, {:.4} bits/byte) in {:.2} s\n",
                     info.original_len,
                     info.compressed_len,
                     info.bits_per_byte(),
@@ -509,40 +533,50 @@ fn run(args: &[String]) -> Result<(), String> {
             opts.format = Format::V3;
             let report = osmium::analyze(&data, &opts).map_err(|e| e.to_string())?;
             if parsed.json {
-                println!("{}", report.to_json());
+                say!("{}", report.to_json());
             } else {
-                println!(
+                say!(
                     "input:        {} bytes (coded: {} bytes, transform: {}, table_bits: {})",
                     report.input_bytes,
                     report.coded_bytes,
                     report.text_transform,
                     report.table_bits
                 );
-                println!(
+                say!(
                     "entropy:      {:.4} bits/byte (order-0 Shannon) -> {:.4} bits/byte (coded, {} bytes)",
                     report.shannon_bpb, report.coded_bpb, report.compressed_bytes
                 );
                 let s = &report.stages;
-                println!(
+                say!(
                     "mixers (bpb): m1={:.4} m2={:.4} m3={:.4} m4={:.4} -> mf={:.4}",
-                    s.mixer1, s.mixer2, s.mixer3, s.mixer4, s.mixer_final
+                    s.mixer1,
+                    s.mixer2,
+                    s.mixer3,
+                    s.mixer4,
+                    s.mixer_final
                 );
-                println!(
+                say!(
                     "sse (bpb):    a1={:.4} a2={:.4} a3={:.4} a4={:.4} ms={:.4} -> final={:.4}",
-                    s.apm1, s.apm2, s.apm3, s.apm4, s.sse_mixer, s.final_pred
+                    s.apm1,
+                    s.apm2,
+                    s.apm3,
+                    s.apm4,
+                    s.sse_mixer,
+                    s.final_pred
                 );
-                println!(
+                say!(
                     "matches:      short={:.1}% (avg {:.1} B), long={:.1}% (avg {:.1} B)",
                     report.short_match_hit_rate * 100.0,
                     report.short_match_avg_len,
                     report.long_match_hit_rate * 100.0,
                     report.long_match_avg_len
                 );
-                print!("ctx hit rate:");
-                for (name, rate) in &report.context_hit_rates {
-                    print!(" {name}={:.0}%", rate * 100.0);
-                }
-                println!();
+                let rates: String = report
+                    .context_hit_rates
+                    .iter()
+                    .map(|(name, rate)| format!(" {name}={:.0}%", rate * 100.0))
+                    .collect();
+                say!("ctx hit rate:{rates}");
             }
         }
         _ => return Err(USAGE.into()),
@@ -561,8 +595,8 @@ fn report(n: usize, m: usize, secs: f64, what: &str) {
     } else {
         0.0
     };
-    eprintln!(
-        "\r{what} {n} -> {m} bytes ({bpc:.4} bits/byte, ratio {:.3}) in {secs:.1} s ({mb_s:.2} MB/s)",
+    note!(
+        "\r{what} {n} -> {m} bytes ({bpc:.4} bits/byte, ratio {:.3}) in {secs:.1} s ({mb_s:.2} MB/s)\n",
         n as f64 / m.max(1) as f64
     );
 }
@@ -572,7 +606,7 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            note!("{e}\n");
             ExitCode::FAILURE
         }
     }
