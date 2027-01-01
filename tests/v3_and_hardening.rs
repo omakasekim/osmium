@@ -262,6 +262,48 @@ fn streaming_differential_and_partial_reads() {
     assert_eq!(v2_stats.sha256, None);
 }
 
+/// `compress_stream` used to ignore `threads`.
+#[test]
+fn streaming_uses_threads_in_bounded_memory() {
+    use std::cell::Cell;
+    /// Counts what was read, and the most that was waiting when a block came out.
+    struct Counted<'a>(&'a [u8], &'a Cell<usize>);
+    impl Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.set(self.1.get() + n);
+            Ok(n)
+        }
+    }
+
+    const BLOCK: usize = 1024;
+    for len in [0, 1, BLOCK, 3 * BLOCK, 4 * BLOCK, 9 * BLOCK + 5] {
+        let data = &wiki_sample(40)[..len];
+        let mut archives = Vec::new();
+        for threads in [1, 4] {
+            let opts = Options {
+                level: 1,
+                block_size: BLOCK,
+                threads,
+                text_transform: true,
+                ..Options::default()
+            };
+            let (read, mut waiting) = (Cell::new(0), 0);
+            let mut archive = Vec::new();
+            osmium::compress_stream(Counted(data, &read), &mut archive, &opts, |done| {
+                waiting = waiting.max(read.get() + BLOCK - done as usize);
+            })
+            .unwrap();
+            if len >= threads * BLOCK {
+                assert_eq!(waiting, threads * BLOCK, "{len} bytes, {threads} threads");
+            }
+            assert_eq!(osmium::decompress(&archive, |_| {}).unwrap(), data);
+            archives.push(archive);
+        }
+        assert_eq!(archives[0], archives[1], "{len} bytes");
+    }
+}
+
 #[test]
 fn text_transform_improves_wiki_compression() {
     let data = wiki_sample(150);

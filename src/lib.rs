@@ -444,6 +444,23 @@ fn encode_v3_block(raw: &[u8], table_bits: u32, text_transform: bool) -> (u32, u
     (raw.len() as u32, coded_len, crc, payload)
 }
 
+/// Encode a few blocks, each on its own thread if there are several.
+fn encode_v3_blocks(
+    raw: &[&[u8]],
+    table_bits: u32,
+    text_transform: bool,
+) -> Vec<(u32, u32, u32, Vec<u8>)> {
+    let encode = |block: &&[u8]| encode_v3_block(block, table_bits, text_transform);
+    #[cfg(not(target_arch = "wasm32"))]
+    if raw.len() > 1 {
+        return std::thread::scope(|s| {
+            let workers: Vec<_> = raw.iter().map(|b| s.spawn(move || encode(b))).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+    }
+    raw.iter().map(encode).collect()
+}
+
 fn decode_v3_block(
     raw_len: usize,
     coded_len: usize,
@@ -994,7 +1011,8 @@ fn read_exact_or_err<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<(), Erro
 /// Compress a stream in bounded memory using the framed `OSM\x03` format.
 ///
 /// Reads input in blocks of `options.block_size` (or [`DEFAULT_STREAM_BLOCK_SIZE`] when `0`)
-/// and writes self-delimiting frames plus a SHA-256 trailer to `writer`.
+/// and writes self-delimiting frames plus a SHA-256 trailer to `writer`. With `options.threads`
+/// above 1 that many blocks are held in memory and encoded at once; the output is the same.
 pub fn compress_stream<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
@@ -1023,38 +1041,54 @@ pub fn compress_stream<R: Read, W: Write>(
         .write_all(&hdr)
         .map_err(|e| Error::Io(e.to_string()))?;
 
-    let mut buf = vec![0u8; block_size];
+    let workers = effective_threads(options.threads, usize::MAX);
+    let mut bufs: Vec<Vec<u8>> = Vec::new();
     let mut hasher = checksum::Sha256::new();
     let mut total_in: u64 = 0;
     let mut total_out: u64 = hdr.len() as u64;
     let mut blocks = 0usize;
 
     loop {
-        let n = read_chunk(&mut reader, &mut buf)?;
-        if n == 0 {
+        // Read up to one block per worker.
+        let mut lens = Vec::with_capacity(workers);
+        while lens.len() < workers {
+            if bufs.len() == lens.len() {
+                bufs.push(vec![0u8; block_size]);
+            }
+            let buf = &mut bufs[lens.len()];
+            let n = read_chunk(&mut reader, buf)?;
+            if n > 0 {
+                hasher.update(&buf[..n]);
+                lens.push(n);
+            }
+            if n < block_size {
+                break;
+            }
+        }
+        if lens.is_empty() {
             break;
         }
-        let chunk = &buf[..n];
-        hasher.update(chunk);
-        let (raw_len, coded_len, crc, payload) =
-            encode_v3_block(chunk, table_bits, options.text_transform);
+        let chunks: Vec<&[u8]> = bufs.iter().zip(&lens).map(|(b, &n)| &b[..n]).collect();
+        for (raw_len, coded_len, crc, payload) in
+            encode_v3_blocks(&chunks, table_bits, options.text_transform)
+        {
+            let mut frame_hdr = [0u8; V3_BLOCK_HEADER_LEN];
+            frame_hdr[0..4].copy_from_slice(&raw_len.to_le_bytes());
+            frame_hdr[4..8].copy_from_slice(&coded_len.to_le_bytes());
+            frame_hdr[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame_hdr[12..16].copy_from_slice(&crc.to_le_bytes());
+            writer
+                .write_all(&frame_hdr)
+                .map_err(|e| Error::Io(e.to_string()))?;
+            writer
+                .write_all(&payload)
+                .map_err(|e| Error::Io(e.to_string()))?;
 
-        let mut frame_hdr = [0u8; V3_BLOCK_HEADER_LEN];
-        frame_hdr[0..4].copy_from_slice(&raw_len.to_le_bytes());
-        frame_hdr[4..8].copy_from_slice(&coded_len.to_le_bytes());
-        frame_hdr[8..12].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame_hdr[12..16].copy_from_slice(&crc.to_le_bytes());
-        writer
-            .write_all(&frame_hdr)
-            .map_err(|e| Error::Io(e.to_string()))?;
-        writer
-            .write_all(&payload)
-            .map_err(|e| Error::Io(e.to_string()))?;
-
-        total_in += n as u64;
-        total_out += (V3_BLOCK_HEADER_LEN + payload.len()) as u64;
-        blocks += 1;
-        progress(total_in);
+            total_in += raw_len as u64;
+            total_out += (V3_BLOCK_HEADER_LEN + payload.len()) as u64;
+            blocks += 1;
+            progress(total_in);
+        }
     }
 
     let digest = hasher.finalize();
