@@ -89,7 +89,10 @@ Plain `osmium c` and `osmium::compress` keep the minimal `OSM\x02` format byte-i
 - **Integrity verification**: Castagnoli CRC-32C per block and SHA-256 over the full stream.
 - **Damage detection for v2 too**: a v2 archive has no checksum, but the arithmetic coder must
   end exactly at the end of the file in the state the encoder recorded there. `d` and `v`
-  check this, which works like a 32-bit checksum. For data you must be able to trust, use v3.
+  check this, which works like a 32-bit checksum of the compressed data. One kind of damage it
+  can't see: a wrong length in the header, if the file ends in `0xFF` bytes or is empty, because
+  the same bytes are then also the correct archive of a file with more or fewer of them. For
+  data you must be able to trust, use v3.
 - **Memory presets**: `-l 1` (`table_bits = 13`, ~7 MiB) through `-l 7` (`table_bits = 23`,
   ~9 GiB), `-l 0` (auto), or explicit `--table-bits 12..23`. The figures are reserved address
   space: since 0.4.0 the context tables are allocated zeroed and pages are committed only when

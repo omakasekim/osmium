@@ -1321,7 +1321,8 @@ pub fn inspect(data: &[u8]) -> Result<ArchiveInfo, Error> {
 /// For `OSM\x03`, verifies every block's CRC-32C, transformed stream structure, total length,
 /// absence of trailing bytes, and full-stream SHA-256. `OSM\x02` stores no checksum, so for
 /// it this verifies that decoding ends exactly at the end of the data, in the state the
-/// encoder recorded there.
+/// encoder recorded there. That misses a wrong length in the header of an empty file or one
+/// that ends in `0xFF` bytes, where the same archive is correct for several lengths.
 pub fn verify(data: &[u8], threads: usize) -> Result<ArchiveInfo, Error> {
     let mut info = inspect(data)?;
     let _ = decompress_with_threads(data, threads, |_| {})?;

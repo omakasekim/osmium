@@ -24,6 +24,10 @@ Archives are unchanged: v2 and v3 output is byte-identical to 0.4.1.
 - A result is flushed to the disk before it takes the place of an existing file, so a power
   cut can no longer leave an empty file under the old name.
 
+### Documented
+- What the damage check for `OSM\x02` can't see: a wrong length in the header of an empty file
+  or one that ends in `0xFF` bytes. The format has no room to tell these apart; v3 does.
+
 ### Added
 - Tests that pin the exact bytes of v2 and v3 archives, damage archives at random in both
   decoders, and run the program with closed outputs.
