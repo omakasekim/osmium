@@ -857,6 +857,17 @@ fn cli_survives_a_reader_that_stops_early() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(0), "{args:?}");
+        #[cfg(target_os = "linux")]
+        {
+            let full = std::fs::File::options().write(true).open("/dev/full");
+            let out = Command::new(bin)
+                .args(args)
+                .stdout(full.unwrap())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("standard output"));
+        }
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
