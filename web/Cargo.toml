@@ -1,6 +1,6 @@
 [package]
 name = "osmium-web"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 publish = false
 description = "Browser build of Osmium (same format as the command-line tool)."
